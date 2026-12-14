@@ -2527,10 +2527,10 @@ fn apply_gfd_defaults() {
     display
         .entry(keys::OPTION_I444.to_owned())
         .or_insert_with(|| "Y".to_owned());
-    // Fit the remote screen into the window instead of scrolling at 1:1.
+    // Keep the session toolbar folded to a small handle; open it only when needed.
     display
-        .entry(keys::OPTION_VIEW_STYLE.to_owned())
-        .or_insert_with(|| "adaptive".to_owned());
+        .entry(keys::OPTION_COLLAPSE_TOOLBAR.to_owned())
+        .or_insert_with(|| "Y".to_owned());
 }
 
 pub fn load_custom_client() {
