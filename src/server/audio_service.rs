@@ -309,6 +309,8 @@ mod cpal_impl {
         sender: audio_capture_queue::CapturePcmSender,
         sample_rate: u32,
         encode_channel: magnum_opus::Channels,
+        // Loopback capture is taken before the endpoint volume, so scale it ourselves.
+        follow_system_volume: bool,
     }
 
     impl CaptureFrameProcessor {
@@ -502,6 +504,7 @@ mod cpal_impl {
             sender,
             sample_rate,
             encode_channel: ch,
+            follow_system_volume: cfg!(windows) && super::get_audio_input().is_empty(),
         };
         let (stream, errors) = match config.sample_format() {
             I8 => build_input_stream::<i8>(device, &config, output)?,
@@ -587,6 +590,11 @@ mod cpal_impl {
             device_channel,
             encode_channel: output.encode_channel as _,
         };
+        let follow_system_volume = output.follow_system_volume;
+        if follow_system_volume {
+            #[cfg(windows)]
+            super::system_volume::start();
+        }
         let mut processor = CaptureFrameProcessor::new(processor_config, output.sender)?;
         let timeout = None;
         let stream = device.build_input_stream(
@@ -600,7 +608,19 @@ mod cpal_impl {
                     (received_samples, received_signal) =
                         log_capture_startup(data, received_samples, received_signal);
                 }
-                frame.process(convert_input_samples(data), |frame| {
+                let gain = if follow_system_volume {
+                    #[cfg(windows)]
+                    {
+                        super::system_volume::gain()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        1.0
+                    }
+                } else {
+                    1.0
+                };
+                frame.process(convert_input_samples(data).map(move |s| s * gain), |frame| {
                     processor_errors.process_frame(|| processor.process(frame));
                 });
             },
@@ -608,6 +628,65 @@ mod cpal_impl {
             timeout,
         )?;
         Ok((stream, errors))
+    }
+}
+
+/// The default render device's volume and mute, applied to loopback capture so that
+/// turning the Windows volume down (or muting it) does the same on the remote side.
+#[cfg(windows)]
+mod system_volume {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    static GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+    static STARTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn gain() -> f32 {
+        f32::from_bits(GAIN.load(Ordering::Relaxed))
+    }
+
+    fn read() -> windows::core::Result<f32> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+            if volume.GetMute()?.as_bool() {
+                return Ok(0.0);
+            }
+            Ok(volume.GetMasterVolumeLevelScalar()?.clamp(0.0, 1.0))
+        }
+    }
+
+    pub fn start() {
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let mut logged = false;
+            loop {
+                match read() {
+                    Ok(g) => GAIN.store(g.to_bits(), Ordering::Relaxed),
+                    Err(e) => {
+                        // Keep the last value; never silence audio because the query failed.
+                        if !logged {
+                            log::warn!("Failed to read system volume: {}", e);
+                            logged = true;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
     }
 }
 
