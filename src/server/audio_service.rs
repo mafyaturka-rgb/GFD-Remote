@@ -635,6 +635,7 @@ mod cpal_impl {
 /// turning the Windows volume down (or muting it) does the same on the remote side.
 #[cfg(windows)]
 mod system_volume {
+    use hbb_common::log;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
