@@ -1,3 +1,4 @@
+# GFD Remote: Windows x64 + macOS arm64 build.
 # Trimmed copy of flutter-build.yml for the drag-and-drop files build:
 # only Windows x64 and macOS arm64, artifacts are attached to the workflow run,
 # no releases are published.
