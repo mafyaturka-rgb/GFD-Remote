@@ -2423,7 +2423,8 @@ static void wf_do_ole_drag_drop(wfClipboard *clipboard)
 			InterlockedExchange(&pump->done, 1);
 			if (pump_thread)
 			{
-				WaitForSingleObject(pump_thread, 2000);
+				/* The pump checks `done` every tick; never free it while it may still run. */
+				WaitForSingleObject(pump_thread, INFINITE);
 				CloseHandle(pump_thread);
 			}
 			free(pump);

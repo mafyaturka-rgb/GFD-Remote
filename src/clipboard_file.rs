@@ -242,6 +242,17 @@ pub const DRAG_DROP_FORMAT_NAME: &str = "RustDeskDragDrop";
 pub const DRAG_OUT_REQUEST_FORMAT_ID: i32 = 0x7DD2;
 pub const DRAG_OUT_REQUEST_FORMAT_NAME: &str = "RustDeskDragOutRequest";
 
+/// Drag and drop makes the peer inject mouse and keyboard input, so it needs
+/// input permission and not only file clipboard permission.
+pub fn is_drag_drop_msg(msg: &Cliprdr) -> bool {
+    let Some(cliprdr::Union::FormatList(list)) = &msg.union else {
+        return false;
+    };
+    list.formats.iter().any(|f| {
+        f.format == DRAG_DROP_FORMAT_NAME || f.format == DRAG_OUT_REQUEST_FORMAT_NAME
+    })
+}
+
 #[cfg(feature = "unix-file-copy-paste")]
 pub mod unix_file_clip {
     use super::*;

@@ -3060,8 +3060,10 @@ int versionCmp(String v1, String v2) {
   return bind.versionToNumber(v: v1) - bind.versionToNumber(v: v2);
 }
 
+const kGfdAppName = 'GFD Remote';
+
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  const name = kGfdAppName;
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
@@ -4236,7 +4238,7 @@ List<String> getPrinterNames() {
 String _appName = '';
 String get appName {
   if (_appName.isEmpty) {
-    _appName = bind.mainGetAppNameSync();
+    _appName = kGfdAppName;
   }
   return _appName;
 }

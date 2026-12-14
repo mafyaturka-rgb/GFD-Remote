@@ -2515,7 +2515,20 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+/// GFD Remote: sharp text by default (best quality, 4:4:4 colour). A user's own
+/// choice in the settings still wins over these defaults.
+fn apply_gfd_defaults() {
+    let mut display = config::DEFAULT_DISPLAY_SETTINGS.write().unwrap();
+    display
+        .entry(keys::OPTION_IMAGE_QUALITY.to_owned())
+        .or_insert_with(|| "best".to_owned());
+    display
+        .entry(keys::OPTION_I444.to_owned())
+        .or_insert_with(|| "Y".to_owned());
+}
+
 pub fn load_custom_client() {
+    apply_gfd_defaults();
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

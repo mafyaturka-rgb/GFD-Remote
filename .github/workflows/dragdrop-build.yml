@@ -1,13 +1,14 @@
 # Trimmed copy of flutter-build.yml for the drag-and-drop files build:
 # only Windows x64 and macOS arm64, artifacts are attached to the workflow run,
 # no releases are published.
-name: Drag and drop build
+name: GFD Remote build
 
 on:
   workflow_dispatch:
   push:
     branches:
       - drag-drop-files
+      - gfd-remote
 
 env:
   SCITER_RUST_VERSION: "1.75" # https://github.com/rustdesk/rustdesk/discussions/7503, also 1.78 has ABI change which causes our sciter version not working, https://blog.rust-lang.org/2024/03/30/i128-layout-update.html

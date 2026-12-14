@@ -3621,6 +3621,10 @@ impl Connection<'_> {
                         && crate::get_builtin_option(keys::OPTION_ONE_WAY_FILE_TRANSFER) == "Y"
                     {
                         // One-way file transfer: never serve this side's clipboard files to the peer.
+                    } else if !self.peer_keyboard_enabled()
+                        && crate::clipboard_file::is_drag_drop_msg(&clip)
+                    {
+                        log::warn!("drag and drop refused: no input permission");
                     } else if let Some(clip) = msg_2_clip(clip) {
                         #[cfg(target_os = "windows")]
                         {

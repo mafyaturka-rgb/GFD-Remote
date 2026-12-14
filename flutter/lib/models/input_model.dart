@@ -465,6 +465,7 @@ class InputModel {
   // while it runs the peer's own drag must not receive further mouse input.
   bool _dragOutAsked = false;
   bool _dragOutActive = false;
+  bool _dragOutStarted = false;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
 
@@ -1669,6 +1670,7 @@ class InputModel {
     DragOutModel.start(sessionId).then((started) {
       if (started) {
         // The native drag owns the mouse now; the peer released its button.
+        _dragOutStarted = true;
         _pressedMouseButtons = 0;
         _lastButtons = 0;
       } else {
@@ -1879,6 +1881,7 @@ class InputModel {
     _stopFling = true;
     _dragOutAsked = false;
     _dragOutActive = false;
+    _dragOutStarted = false;
     if (isDesktop) _queryOtherWindowCoords = true;
     _remoteWindowCoords = [];
     _windowRect = null;
@@ -1924,10 +1927,15 @@ class InputModel {
   void onPointUpImage(PointerUpEvent e) {
     if (isDesktop) _queryOtherWindowCoords = false;
     if (_dragOutActive) {
-      // The peer already cancelled its drag and released the button.
       _dragOutActive = false;
-      _pressedMouseButtons = 0;
-      return;
+      if (_dragOutStarted) {
+        // The peer already cancelled its drag and released the button.
+        _dragOutStarted = false;
+        _pressedMouseButtons = 0;
+        return;
+      }
+      // Released before the peer answered: the peer still holds the button,
+      // so the release must reach it.
     }
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;

@@ -100,14 +100,19 @@ class SubWindowDropTarget: NSView {
         sender.enumerateDraggingItems(options: [], for: nil, classes: [NSFilePromiseReceiver.self, NSURL.self], searchOptions: searchOptions) { item, _, _ in
             switch item.item {
             case let receiver as NSFilePromiseReceiver:
-                group.enter()
+                // The reader runs once per promised file: enter once per file and
+                // never leave more often than entered (an unbalanced leave crashes).
+                var pending = max(receiver.fileTypes.count, 1)
+                for _ in 0..<pending { group.enter() }
                 receiver.receivePromisedFiles(atDestination: self.destinationURL, options: [:], operationQueue: self.workQueue) { fileURL, error in
+                    lock.lock()
                     if error == nil {
-                        lock.lock()
                         urls.append(fileURL.path)
-                        lock.unlock()
                     }
-                    group.leave()
+                    let leave = pending > 0
+                    if leave { pending -= 1 }
+                    lock.unlock()
+                    if leave { group.leave() }
                 }
             case let fileURL as URL:
                 lock.lock()
