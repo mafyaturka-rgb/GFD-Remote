@@ -458,6 +458,26 @@ class RustdeskImpl {
         () => js.context.callMethod('setByName', ['custom-fps', fps]));
   }
 
+  bool sessionDragOutRequest({required UuidValue sessionId, dynamic hint}) {
+    return false;
+  }
+
+  String sessionDragOutPoll({required UuidValue sessionId, dynamic hint}) {
+    return '';
+  }
+
+  bool sessionDragOutWrite(
+      {required UuidValue sessionId, required String dir, dynamic hint}) {
+    return false;
+  }
+
+  bool sessionDropFiles(
+      {required UuidValue sessionId,
+      required List<String> paths,
+      dynamic hint}) {
+    return false;
+  }
+
   Future<void> sessionLockScreen({required UuidValue sessionId, dynamic hint}) {
     return Future(() => js.context.callMethod('setByName', ['lock_screen']));
   }

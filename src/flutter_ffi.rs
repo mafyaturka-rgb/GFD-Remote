@@ -601,6 +601,133 @@ pub fn session_set_trackpad_speed(session_id: SessionID, value: i32) {
     }
 }
 
+/// Files dropped from the local file manager onto the remote view.
+/// Offers them to the peer through the clipboard file channel and asks the peer
+/// to drop them at its current cursor position (the view moves the remote cursor
+/// to the drop point first). Returns false if drag and drop is not available.
+pub fn session_drop_files(session_id: SessionID, paths: Vec<String>) -> SyncReturn<bool> {
+    #[cfg(feature = "unix-file-copy-paste")]
+    {
+        use crate::client::Interface as _;
+        log::info!("drag and drop files: dropped {} item(s) onto the remote view", paths.len());
+        if paths.is_empty() {
+            return SyncReturn(false);
+        }
+        let Some(s) = sessions::get_session_by_session_id(&session_id) else {
+            log::warn!("drag and drop files: session not found");
+            return SyncReturn(false);
+        };
+        {
+            let version = s.lc.read().unwrap().version;
+            if !crate::is_support_file_copy_paste_num(version) || !s.is_file_clipboard_required() {
+                log::warn!(
+                    "drag and drop files: file copy paste is not available (peer version {}, required {})",
+                    version,
+                    s.is_file_clipboard_required()
+                );
+                return SyncReturn(false);
+            }
+            match clipboard::platform::unix::serv_files::sync_files(&paths) {
+                Ok(()) => {
+                    let mut format_list =
+                        crate::clipboard_file::unix_file_clip::get_format_list();
+                    if let clipboard::ClipboardFile::FormatList { format_list } =
+                        &mut format_list
+                    {
+                        format_list.push((
+                            crate::clipboard_file::DRAG_DROP_FORMAT_ID,
+                            crate::clipboard_file::DRAG_DROP_FORMAT_NAME.to_owned(),
+                        ));
+                    }
+                    log::info!("drag and drop files: offering {:?} to the peer", format_list);
+                    s.send(crate::client::Data::Message(
+                        crate::clipboard_file::clip_2_msg(format_list),
+                    ));
+                    return SyncReturn(true);
+                }
+                Err(e) => {
+                    log::error!("drag and drop files: failed to sync files: {}", e);
+                }
+            }
+        }
+        SyncReturn(false)
+    }
+    #[cfg(not(feature = "unix-file-copy-paste"))]
+    {
+        let _ = (session_id, paths);
+        SyncReturn(false)
+    }
+}
+
+/// A drag started on the remote desktop left the remote view (mouse button still
+/// held). Asks the peer for the files being dragged; poll `session_drag_out_poll`.
+pub fn session_drag_out_request(session_id: SessionID) -> SyncReturn<bool> {
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    let ok = drag_out_request(&session_id);
+    #[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+    let ok = {
+        let _ = session_id;
+        false
+    };
+    SyncReturn(ok)
+}
+
+#[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+fn drag_out_request(session_id: &SessionID) -> bool {
+    use crate::client::Interface as _;
+    let Some(s) = sessions::get_session_by_session_id(session_id) else {
+        return false;
+    };
+    let version = s.lc.read().unwrap().version;
+    if !crate::is_support_file_copy_paste_num(version) || !s.is_file_clipboard_required() {
+        return false;
+    }
+    clipboard::platform::unix::macos::pasteboard_context::reset_drag_out();
+    log::info!("drag out: asking the peer for the dragged files");
+    s.send(crate::client::Data::Message(crate::clipboard_file::clip_2_msg(
+        clipboard::ClipboardFile::FormatList {
+            format_list: vec![(
+                crate::clipboard_file::DRAG_OUT_REQUEST_FORMAT_ID,
+                crate::clipboard_file::DRAG_OUT_REQUEST_FORMAT_NAME.to_owned(),
+            )],
+        },
+    )));
+    true
+}
+
+/// The dragged files once the peer has answered, one per line: "d:<name>" for a
+/// folder, "f:<name>" for a file. Empty until then.
+pub fn session_drag_out_poll(session_id: SessionID) -> SyncReturn<String> {
+    let _ = session_id;
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    let items = clipboard::platform::unix::macos::pasteboard_context::take_drag_out_items()
+        .unwrap_or_default();
+    #[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+    let items = String::new();
+    SyncReturn(items)
+}
+
+/// The dragged-out files were dropped into the local folder `dir`: fetch them.
+pub fn session_drag_out_write(session_id: SessionID, dir: String) -> SyncReturn<bool> {
+    let _ = session_id;
+    #[cfg(all(target_os = "macos", feature = "unix-file-copy-paste"))]
+    let ok = match clipboard::platform::unix::macos::pasteboard_context::start_drag_out_download(
+        &dir,
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            log::error!("drag out: failed to fetch the files into {}: {}", dir, e);
+            false
+        }
+    };
+    #[cfg(not(all(target_os = "macos", feature = "unix-file-copy-paste")))]
+    let ok = {
+        let _ = dir;
+        false
+    };
+    SyncReturn(ok)
+}
+
 pub fn session_lock_screen(session_id: SessionID) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.lock_screen();

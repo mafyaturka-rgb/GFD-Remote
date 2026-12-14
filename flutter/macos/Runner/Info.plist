@@ -49,5 +49,8 @@
 	<string>NSApplication</string>
     <key>LSUIElement</key>
     <string>1</string>
+	<!-- Never let App Nap throttle a running remote session (it stalled big file copies). -->
+	<key>NSAppSleepDisabled</key>
+	<true/>
 </dict>
 </plist>

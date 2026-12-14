@@ -35,6 +35,198 @@ class RelativeMouseState {
     private init() {}
 }
 
+/// Drop target for a desktop_multi_window sub-window.
+///
+/// Speaks the same "desktop_drop" method channel protocol as the desktop_drop
+/// plugin (entered / updated / exited / performOperation), so the Dart
+/// `DropTarget` widget works unchanged, but it lives in the sub-window's own view
+/// and talks to the sub-window's own engine.
+class SubWindowDropTarget: NSView {
+    private let channel: FlutterMethodChannel
+
+    static func attach(to controller: FlutterViewController) {
+        let channel = FlutterMethodChannel(name: "desktop_drop", binaryMessenger: controller.engine.binaryMessenger)
+        let view = SubWindowDropTarget(frame: controller.view.bounds, channel: channel)
+        view.autoresizingMask = [.width, .height]
+        view.registerForDraggedTypes(NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
+        view.registerForDraggedTypes([NSPasteboard.PasteboardType.fileURL])
+        controller.view.addSubview(view)
+        DragOutSource.attach(to: controller, view: view)
+    }
+
+    init(frame frameRect: NSRect, channel: FlutterMethodChannel) {
+        self.channel = channel
+        super.init(frame: frameRect)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        // Files dragged out of the remote desktop must not be dropped back into it.
+        if sender.draggingSource is DragOutSource { return [] }
+        channel.invokeMethod("entered", arguments: convertPoint(sender.draggingLocation))
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if sender.draggingSource is DragOutSource { return [] }
+        channel.invokeMethod("updated", arguments: convertPoint(sender.draggingLocation))
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        channel.invokeMethod("exited", arguments: nil)
+    }
+
+    private lazy var destinationURL: URL = {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Drops")
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+        return url
+    }()
+
+    private lazy var workQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        var urls = [String]()
+        let lock = NSLock()
+        let searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        let group = DispatchGroup()
+        sender.enumerateDraggingItems(options: [], for: nil, classes: [NSFilePromiseReceiver.self, NSURL.self], searchOptions: searchOptions) { item, _, _ in
+            switch item.item {
+            case let receiver as NSFilePromiseReceiver:
+                group.enter()
+                receiver.receivePromisedFiles(atDestination: self.destinationURL, options: [:], operationQueue: self.workQueue) { fileURL, error in
+                    if error == nil {
+                        lock.lock()
+                        urls.append(fileURL.path)
+                        lock.unlock()
+                    }
+                    group.leave()
+                }
+            case let fileURL as URL:
+                lock.lock()
+                urls.append(fileURL.path)
+                lock.unlock()
+            default:
+                break
+            }
+        }
+        group.notify(queue: .main) {
+            self.channel.invokeMethod("performOperation", arguments: urls)
+        }
+        return true
+    }
+
+    private func convertPoint(_ location: NSPoint) -> [CGFloat] {
+        return [location.x, bounds.height - location.y]
+    }
+}
+
+/// Continues, as a native macOS drag, a drag of files that started on the remote
+/// desktop and left the remote view. Each item is a file promise: when it is
+/// dropped (e.g. in Finder), Flutter is asked to fetch the files from the peer
+/// into the drop folder ("rustdesk_drag_out" channel).
+class DragOutSource: NSObject, NSDraggingSource, NSFilePromiseProviderDelegate {
+    private static var sources: [DragOutSource] = []
+    private let channel: FlutterMethodChannel
+    private weak var view: NSView?
+    private var requestedFetch = false
+    private let workQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    static func attach(to controller: FlutterViewController, view: NSView) {
+        let channel = FlutterMethodChannel(name: "rustdesk_drag_out", binaryMessenger: controller.engine.binaryMessenger)
+        let source = DragOutSource(channel: channel, view: view)
+        sources.append(source)
+        channel.setMethodCallHandler { call, result in
+            if call.method == "startDragOut", let items = call.arguments as? [[String: Any]] {
+                result(source.start(items: items))
+            } else {
+                result(FlutterMethodNotImplemented)
+            }
+        }
+    }
+
+    init(channel: FlutterMethodChannel, view: NSView) {
+        self.channel = channel
+        self.view = view
+        super.init()
+    }
+
+    func start(items: [[String: Any]]) -> Bool {
+        guard let view = view, let window = view.window, !items.isEmpty else { return false }
+        // The user may have released the button while the peer was answering.
+        guard NSEvent.pressedMouseButtons & 1 == 1 else { return false }
+        let location = window.mouseLocationOutsideOfEventStream
+        let event: NSEvent
+        if let current = NSApp.currentEvent,
+           current.type == .leftMouseDragged || current.type == .leftMouseDown,
+           current.window === window {
+            event = current
+        } else if let synthetic = NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: location, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+            event = synthetic
+        } else {
+            return false
+        }
+        let point = view.convert(location, from: nil)
+        var draggingItems = [NSDraggingItem]()
+        for (index, item) in items.enumerated() {
+            guard let name = item["name"] as? String, !name.isEmpty else { continue }
+            let isDir = (item["isDir"] as? Bool) ?? false
+            let provider = NSFilePromiseProvider(fileType: isDir ? "public.folder" : "public.data", delegate: self)
+            provider.userInfo = name
+            let draggingItem = NSDraggingItem(pasteboardWriter: provider)
+            let icon: NSImage = isDir
+                ? (NSImage(named: NSImage.folderName) ?? NSImage())
+                : NSWorkspace.shared.icon(forFileType: (name as NSString).pathExtension.isEmpty ? "public.data" : (name as NSString).pathExtension)
+            let offset = CGFloat(index) * 4
+            draggingItem.setDraggingFrame(NSRect(x: point.x - 24 + offset, y: point.y - 24 - offset, width: 48, height: 48), contents: icon)
+            draggingItems.append(draggingItem)
+        }
+        if draggingItems.isEmpty { return false }
+        requestedFetch = false
+        view.beginDraggingSession(with: draggingItems, event: event, source: self)
+        return true
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        return context == .outsideApplication ? .copy : []
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        return (filePromiseProvider.userInfo as? String) ?? "file"
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        return workQueue
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
+        let dir = url.deletingLastPathComponent().path
+        DispatchQueue.main.async {
+            // One request fetches every dragged file into the drop folder.
+            if !self.requestedFetch {
+                self.requestedFetch = true
+                self.channel.invokeMethod("writeDragOut", arguments: dir)
+            }
+            // The files are written by RustDesk's clipboard file transfer, with its own progress.
+            completionHandler(nil)
+        }
+    }
+}
+
 class MainFlutterWindow: NSWindow {
     private static let fullscreenWorkAreaSizes = NSMapTable<NSWindow, NSValue>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
@@ -73,7 +265,10 @@ class MainFlutterWindow: NSWindow {
             // DesktopLifecyclePlugin.register(with: controller.registrar(forPlugin: "DesktopLifecyclePlugin"))
             // Note: copy below from above RegisterGeneratedPlugins
             self.setMethodHandler(registrar: controller.registrar(forPlugin: "RustDeskPlugin"))
-            DesktopDropPlugin.register(with: controller.registrar(forPlugin: "DesktopDropPlugin"))
+            // desktop_drop's register() always attaches its drop view to the *main* window,
+            // so drops onto a sub-window (remote desktop, file transfer) never arrived.
+            // Attach an equivalent drop view to this sub-window itself.
+            SubWindowDropTarget.attach(to: controller)
             DeviceInfoPlusMacosPlugin.register(with: controller.registrar(forPlugin: "DeviceInfoPlusMacosPlugin"))
             FlutterCustomCursorPlugin.register(with: controller.registrar(forPlugin: "FlutterCustomCursorPlugin"))
             FPPPackageInfoPlusPlugin.register(with: controller.registrar(forPlugin: "FPPPackageInfoPlusPlugin"))

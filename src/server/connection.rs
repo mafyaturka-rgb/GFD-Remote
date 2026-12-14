@@ -390,6 +390,8 @@ pub struct Connection<'a> {
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
     file_transfer: Option<(String, bool)>,
+    /// The send timeout was raised for a clipboard file transfer (see FileContentsResponse).
+    file_contents_send_timeout_raised: bool,
     view_camera: bool,
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
@@ -637,6 +639,7 @@ impl Connection<'_> {
             timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_timer: crate::rustdesk_interval(time::interval(SEC30)),
             file_transfer: None,
+            file_contents_send_timeout_raised: false,
             view_camera: false,
             terminal: false,
             port_forward_socket: None,
@@ -1005,6 +1008,18 @@ impl Connection<'_> {
                                     );
                                 }
                                 _ => {
+                                    if matches!(clip, clipboard::ClipboardFile::FileContentsResponse { .. })
+                                        && !conn.file_contents_send_timeout_raised
+                                    {
+                                        // Copying (or dragging out) a big file sends multi-megabyte
+                                        // chunks through this remote session. Give them the file
+                                        // transfer send timeout instead of the 12 s video one, so a
+                                        // short stall on the peer does not drop the session and the
+                                        // whole copy with it.
+                                        conn.file_contents_send_timeout_raised = true;
+                                        conn.stream.set_send_timeout(SEND_TIMEOUT_OTHER);
+                                        log::info!("clipboard file transfer: send timeout raised to {} ms", SEND_TIMEOUT_OTHER);
+                                    }
                                     allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
                                 }
                             }
