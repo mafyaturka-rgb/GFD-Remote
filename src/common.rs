@@ -2518,6 +2518,8 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 /// GFD Remote: sharp text by default (best quality, 4:4:4 colour). A user's own
 /// choice in the settings still wins over these defaults.
 fn apply_gfd_defaults() {
+    // No space: Windows install/service commands use the name unquoted.
+    *config::APP_NAME.write().unwrap() = "GFDRemote".to_owned();
     let mut display = config::DEFAULT_DISPLAY_SETTINGS.write().unwrap();
     display
         .entry(keys::OPTION_IMAGE_QUALITY.to_owned())
