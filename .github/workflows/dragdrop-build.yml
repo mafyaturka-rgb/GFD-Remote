@@ -738,6 +738,21 @@ jobs:
           # Opt-in, and its macOS tests run nowhere else.
           cargo test --locked --release -p clipboard --features unix-file-copy-paste
 
+      - name: Ad-hoc sign the app bundle
+        if: env.UPLOAD_ARTIFACT == 'true'
+        run: |
+          # Without a certificate, every nested binary must carry the same ad-hoc
+          # signature as the main executable, or dyld refuses to load the frameworks
+          # ("different Team IDs"). Sign from the inside out.
+          APP=./flutter/build/macos/Build/Products/Release/GFDRemote.app
+          find "$APP/Contents" -type f \( -name "*.dylib" -o -perm +111 \) ! -path "$APP/Contents/MacOS/GFDRemote" \
+            -exec codesign --force --timestamp=none -s - {} \;
+          for f in "$APP"/Contents/Frameworks/*.framework; do
+            codesign --force --timestamp=none -s - "$f"
+          done
+          codesign --force --timestamp=none -s - "$APP"
+          codesign --verify --deep --strict -vv "$APP"
+
       - name: create unsigned dmg
         if: env.UPLOAD_ARTIFACT == 'true'
         run: |
