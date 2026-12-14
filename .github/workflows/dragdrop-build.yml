@@ -358,12 +358,20 @@ jobs:
           name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
           path: "./rustdesk"
 
+      - name: Prepare GFDRemote folder
+        if: env.UPLOAD_ARTIFACT == 'true'
+        shell: pwsh
+        # The installer expects the exe to already carry the app name.
+        run: |
+          Copy-Item -Recurse ./rustdesk ./GFDRemote
+          Rename-Item ./GFDRemote/rustdesk.exe GFDRemote.exe
+
       - name: Upload unsigned
         if: env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: GFDRemote-windows-${{ matrix.job.arch }}
-          path: rustdesk
+          path: GFDRemote
 
       - name: Sign rustdesk files
         if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
