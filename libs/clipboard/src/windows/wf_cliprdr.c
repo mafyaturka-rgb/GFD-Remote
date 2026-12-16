@@ -2207,7 +2207,7 @@ static UINT cliprdr_send_response_filecontents(
  * accepting virtual files) receives a normal drop and copies the files.
  **********************************************************************************/
 
-/* Drag and drop diagnostics: %TEMP%\rustdesk-dragdrop.log */
+/* Drag and drop diagnostics: %TEMP%\gfdremote-dragdrop.log */
 static void wf_dd_log(const char *fmt, ...)
 {
 	char path[MAX_PATH];
@@ -2217,7 +2217,7 @@ static void wf_dd_log(const char *fmt, ...)
 	va_list args;
 	if (n == 0 || n > MAX_PATH - 32)
 		return;
-	if (FAILED(StringCchCatA(path, MAX_PATH, "rustdesk-dragdrop.log")))
+	if (FAILED(StringCchCatA(path, MAX_PATH, "gfdremote-dragdrop.log")))
 		return;
 	if (fopen_s(&f, path, "a") != 0 || !f)
 		return;
