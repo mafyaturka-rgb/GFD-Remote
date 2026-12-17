@@ -1,4 +1,13 @@
 use clipboard::ClipboardFile;
+use hbb_common::{
+    bytes::Bytes,
+    bytes_codec::{BytesCodec, MAX_FRAME_LENGTH},
+    futures::SinkExt,
+    protobuf::Message as _,
+    tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    tokio_util::codec::Framed,
+    ResultType, Stream,
+};
 use base::message_proto::*;
 
 pub fn clip_2_msg(clip: ClipboardFile) -> Message {
@@ -251,6 +260,44 @@ pub fn is_drag_drop_msg(msg: &Cliprdr) -> bool {
     list.formats.iter().any(|f| {
         f.format == DRAG_DROP_FORMAT_NAME || f.format == DRAG_OUT_REQUEST_FORMAT_NAME
     })
+}
+
+/// Same frame as `framed.send(data)`, but `BytesCodec` copies the payload byte by byte, which takes
+/// longer than the LAN itself for megabytes of file data.
+pub async fn send_frame<T>(framed: &mut Framed<T, BytesCodec>, data: Bytes) -> ResultType<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    const DIRECT_MIN: usize = 64 * 1024;
+    if data.len() < DIRECT_MIN || data.len() > MAX_FRAME_LENGTH {
+        framed.send(data).await?;
+        return Ok(());
+    }
+    framed.flush().await?;
+    let (tag, head_len) = if data.len() <= 0x3FFFFF { (2, 3) } else { (3, 4) };
+    let head = ((data.len() << 2) as u32 | tag).to_le_bytes();
+    let io = framed.get_mut();
+    io.write_all(&head[..head_len]).await?;
+    io.write_all(&data).await?;
+    io.flush().await?;
+    Ok(())
+}
+
+pub async fn send_clip_msg(stream: &mut Stream, msg: &Message) -> ResultType<()> {
+    let Stream::Tcp(tcp) = stream else {
+        return stream.send(msg).await;
+    };
+    let mut data = msg.write_to_bytes()?;
+    if let Some(key) = tcp.2.as_mut() {
+        data = key.enc(&data);
+    }
+    let ms_timeout = tcp.3;
+    let send = send_frame(&mut tcp.0, data.into());
+    if ms_timeout > 0 {
+        hbb_common::timeout(ms_timeout, send).await?
+    } else {
+        send.await
+    }
 }
 
 pub fn file_data_len(clip: &Cliprdr) -> usize {
@@ -525,6 +572,27 @@ pub mod unix_file_clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::{futures::StreamExt, tokio};
+
+    #[tokio::test]
+    async fn test_send_frame_matches_codec() {
+        // Either side of the direct write threshold and of the 3 and 4 byte headers.
+        for len in [1, 64 * 1024 - 1, 64 * 1024, 0x3FFFFF, 0x400000, 5_000_000] {
+            let data = Bytes::from((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let mut tx = Framed::new(a, BytesCodec::new());
+            let mut rx = Framed::new(b, BytesCodec::new());
+            let sent = data.clone();
+            let task = tokio::spawn(async move {
+                send_frame(&mut tx, sent.clone()).await.unwrap();
+                tx.send(sent).await.unwrap();
+            });
+            for _ in 0..2 {
+                assert!(rx.next().await.unwrap().unwrap()[..] == data[..], "{len}");
+            }
+            task.await.unwrap();
+        }
+    }
 
     fn is_request(clip: ClipboardFile) -> bool {
         match clip_2_msg(clip).union {

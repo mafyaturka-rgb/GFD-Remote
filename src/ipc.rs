@@ -1830,7 +1830,7 @@ where
                     requested_data: Vec::new(),
                 }))
                 .await?;
-                self.send_raw(requested_data.into()).await
+                crate::clipboard_file::send_frame(&mut self.inner, requested_data.into()).await
             }
             clip => self.send(&Data::ClipboardFile(clip)).await,
         }

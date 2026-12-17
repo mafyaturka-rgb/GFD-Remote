@@ -1020,7 +1020,7 @@ impl Connection<'_> {
                                         conn.stream.set_send_timeout(SEND_TIMEOUT_OTHER);
                                         log::info!("clipboard file transfer: send timeout raised to {} ms", SEND_TIMEOUT_OTHER);
                                     }
-                                    allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
+                                    allow_err!(send_clip_msg(&mut conn.stream, &clip_2_msg(clip)).await);
                                 }
                             }
                         }

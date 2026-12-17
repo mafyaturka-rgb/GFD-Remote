@@ -2531,6 +2531,12 @@ fn apply_gfd_defaults() {
     display
         .entry(keys::OPTION_COLLAPSE_TOOLBAR.to_owned())
         .or_insert_with(|| "Y".to_owned());
+    // On a LAN it can beat the direct TCP connection, which moves files twice as fast.
+    config::DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .entry(keys::OPTION_ENABLE_WEBRTC.to_owned())
+        .or_insert_with(|| "N".to_owned());
 }
 
 pub fn load_custom_client() {

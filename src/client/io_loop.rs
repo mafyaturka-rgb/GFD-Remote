@@ -548,7 +548,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.initial_clipboard_pending = false;
                         }
                         let msg = crate::clipboard_file::clip_2_msg(clip);
-                        allow_err!(peer.send(&msg).await);
+                        allow_err!(crate::clipboard_file::send_clip_msg(peer, &msg).await);
                         self.file_speed
                             .add(crate::clipboard_file::file_data_len(msg.cliprdr()));
                     }
@@ -2915,7 +2915,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
 
                 for msg in out_msgs.into_iter() {
-                    allow_err!(_peer.send(&msg).await);
+                    allow_err!(crate::clipboard_file::send_clip_msg(_peer, &msg).await);
                     self.file_speed
                         .add(crate::clipboard_file::file_data_len(msg.cliprdr()));
                 }
