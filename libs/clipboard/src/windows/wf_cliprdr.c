@@ -2632,6 +2632,325 @@ static BOOL wf_paste_into_folder(wfClipboard *clipboard, IShellItem *folder)
 	return SUCCEEDED(hr);
 }
 
+/* The shell flushes every pasted file to disk, which takes up to 0.2 s per file on a busy disk. So
+ * the files are written here, into a hidden folder next to their destination, and then moved by
+ * the shell, which still asks about name conflicts. */
+#define WF_PASTE_CHUNK (1024u * 1024u)
+
+/* IProgressDialog. The C declaration in shlobj_core.h lacks the IUnknown methods, so calls through
+ * it land on the wrong vtable entries. */
+typedef struct WfProgressDialog WfProgressDialog;
+typedef struct
+{
+	HRESULT(STDMETHODCALLTYPE *QueryInterface)(WfProgressDialog *, REFIID, void **);
+	ULONG(STDMETHODCALLTYPE *AddRef)(WfProgressDialog *);
+	ULONG(STDMETHODCALLTYPE *Release)(WfProgressDialog *);
+	HRESULT(STDMETHODCALLTYPE *StartProgressDialog)(WfProgressDialog *, HWND, IUnknown *, DWORD, LPCVOID);
+	HRESULT(STDMETHODCALLTYPE *StopProgressDialog)(WfProgressDialog *);
+	HRESULT(STDMETHODCALLTYPE *SetTitle)(WfProgressDialog *, PCWSTR);
+	HRESULT(STDMETHODCALLTYPE *SetAnimation)(WfProgressDialog *, HINSTANCE, UINT);
+	BOOL(STDMETHODCALLTYPE *HasUserCancelled)(WfProgressDialog *);
+	HRESULT(STDMETHODCALLTYPE *SetProgress)(WfProgressDialog *, DWORD, DWORD);
+	HRESULT(STDMETHODCALLTYPE *SetProgress64)(WfProgressDialog *, ULONGLONG, ULONGLONG);
+	HRESULT(STDMETHODCALLTYPE *SetLine)(WfProgressDialog *, DWORD, PCWSTR, BOOL, LPCVOID);
+	HRESULT(STDMETHODCALLTYPE *SetCancelMsg)(WfProgressDialog *, PCWSTR, LPCVOID);
+	HRESULT(STDMETHODCALLTYPE *Timer)(WfProgressDialog *, DWORD, LPCVOID);
+} WfProgressDialogVtbl;
+struct WfProgressDialog
+{
+	const WfProgressDialogVtbl *lpVtbl;
+};
+
+static HRESULT wf_last_error(void)
+{
+	DWORD error = GetLastError();
+	return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+}
+
+/* Create the folders of `path` below its first `root_len` characters, the last part too if `all`. */
+static void wf_paste_create_dirs(WCHAR *path, size_t root_len, BOOL all)
+{
+	WCHAR *p;
+	for (p = path + root_len + 1; *p; p++)
+	{
+		if (*p != L'\\')
+			continue;
+		*p = L'\0';
+		CreateDirectoryW(path, NULL);
+		*p = L'\\';
+	}
+	if (all)
+		CreateDirectoryW(path, NULL);
+}
+
+static HRESULT wf_paste_write_file(IStream *stream, const FILEDESCRIPTORW *dsc, const WCHAR *path,
+                                   BYTE *buf, WfProgressDialog *progress, ULONGLONG done,
+                                   ULONGLONG total)
+{
+	HRESULT hr = S_OK;
+	HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (file == INVALID_HANDLE_VALUE)
+		return wf_last_error();
+	for (;;)
+	{
+		MSG msg;
+		ULONG got = 0;
+		DWORD written = 0;
+		/* Let other applications use the clipboard, which this thread serves. */
+		PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+		if (progress->lpVtbl->HasUserCancelled(progress))
+		{
+			hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+			break;
+		}
+		hr = IStream_Read(stream, buf, WF_PASTE_CHUNK, &got);
+		if (FAILED(hr) || got == 0)
+			break;
+		if (!WriteFile(file, buf, got, &written, NULL) || written != got)
+		{
+			hr = wf_last_error();
+			break;
+		}
+		done += got;
+		progress->lpVtbl->SetProgress64(progress, done, total);
+	}
+	if (SUCCEEDED(hr) && (dsc->dwFlags & FD_WRITESTIME))
+		SetFileTime(file, NULL, NULL, &dsc->ftLastWriteTime);
+	CloseHandle(file);
+	if (FAILED(hr))
+	{
+		DeleteFileW(path);
+		return hr;
+	}
+	if (dsc->dwFlags & FD_ATTRIBUTES)
+		SetFileAttributesW(path, FILE_ATTRIBUTE_ARCHIVE |
+		                             (dsc->dwFileAttributes &
+		                              (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)));
+	return S_OK;
+}
+
+/* Returns IDCANCEL, IDTRYAGAIN or IDCONTINUE (skip the file). */
+static int wf_paste_ask(const WCHAR *name, HRESULT error)
+{
+	WCHAR text[MAX_PATH + 600];
+	WCHAR reason[512] = L"";
+	FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, (DWORD)error, 0,
+	               reason, ARRAYSIZE(reason), NULL);
+	StringCchPrintfW(text, ARRAYSIZE(text), L"%ls\n\n%ls(0x%08lx)", name, reason, error);
+	return MessageBoxW(NULL, text, L"GFD Remote",
+	                   MB_CANCELTRYCONTINUE | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+}
+
+static HRESULT wf_paste_write_all(wfClipboard *clipboard, IDataObject *data_obj,
+                                  const FILEGROUPDESCRIPTORW *group, WCHAR *path, size_t path_cch,
+                                  size_t root_len, WfProgressDialog *progress)
+{
+	HRESULT hr = S_OK;
+	ULONGLONG total = 0;
+	ULONGLONG done = 0;
+	UINT i;
+	BYTE *buf = (BYTE *)malloc(WF_PASTE_CHUNK);
+	if (!buf)
+		return E_OUTOFMEMORY;
+	for (i = 0; i < group->cItems; i++)
+		total += ((ULONGLONG)group->fgd[i].nFileSizeHigh << 32) | group->fgd[i].nFileSizeLow;
+
+	for (i = 0; i < group->cItems && SUCCEEDED(hr); i++)
+	{
+		const FILEDESCRIPTORW *dsc = &group->fgd[i];
+		BOOL is_dir = (dsc->dwFlags & FD_ATTRIBUTES) &&
+		              (dsc->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+		FORMATETC fmt = {0};
+		STGMEDIUM medium = {0};
+		WCHAR *p;
+
+		hr = StringCchPrintfW(path + root_len, path_cch - root_len, L"\\%ls", dsc->cFileName);
+		if (FAILED(hr))
+			break;
+		for (p = path + root_len; *p; p++)
+		{
+			if (*p == L'/')
+				*p = L'\\';
+		}
+		wf_paste_create_dirs(path, root_len, is_dir);
+		if (is_dir)
+			continue;
+
+		progress->lpVtbl->SetLine(progress, 1, dsc->cFileName, TRUE, NULL);
+		fmt.cfFormat = (CLIPFORMAT)RegisterClipboardFormat(CFSTR_FILECONTENTS);
+		fmt.dwAspect = DVASPECT_CONTENT;
+		fmt.lindex = (LONG)i;
+		fmt.tymed = TYMED_ISTREAM;
+		hr = IDataObject_GetData(data_obj, &fmt, &medium);
+		while (SUCCEEDED(hr))
+		{
+			LARGE_INTEGER start = {0};
+			int answer;
+			hr = wf_paste_write_file(medium.pstm, dsc, path, buf, progress, done, total);
+			if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ||
+			    clipboard->context->IsStopped)
+				break;
+			wf_dd_log("writing file %u failed: 0x%08lx", i, hr);
+			answer = wf_paste_ask(dsc->cFileName, hr);
+			/* `copied` is cleared when the connection ends, also while asking. */
+			if (!clipboard->copied || (answer != IDTRYAGAIN && answer != IDCONTINUE))
+			{
+				hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+				break;
+			}
+			hr = S_OK;
+			if (answer == IDCONTINUE)
+				break;
+			IStream_Seek(medium.pstm, start, STREAM_SEEK_SET, NULL);
+		}
+		if (medium.pstm)
+			IStream_Release(medium.pstm);
+		done += ((ULONGLONG)dsc->nFileSizeHigh << 32) | dsc->nFileSizeLow;
+		progress->lpVtbl->SetProgress64(progress, done, total);
+	}
+	free(buf);
+	return hr;
+}
+
+/* Move everything in `staging` to `folder`, or delete `staging` when `folder` is NULL. */
+static HRESULT wf_paste_finish(const WCHAR *staging, IShellItem *folder)
+{
+	IFileOperation *op = NULL;
+	IShellItem *item = NULL;
+	WCHAR path[MAX_PATH * 2];
+	HRESULT hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_ALL, &IID_IFileOperation,
+	                              (void **)&op);
+	if (FAILED(hr) || !op)
+		return hr;
+	if (folder)
+	{
+		WIN32_FIND_DATAW data;
+		HANDLE find;
+		IFileOperation_SetOperationFlags(op, FOF_NOCONFIRMMKDIR);
+		hr = StringCchPrintfW(path, ARRAYSIZE(path), L"%ls\\*", staging);
+		find = SUCCEEDED(hr) ? FindFirstFileW(path, &data) : INVALID_HANDLE_VALUE;
+		if (SUCCEEDED(hr) && find == INVALID_HANDLE_VALUE)
+			hr = wf_last_error();
+		if (find != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
+					continue;
+				hr = StringCchPrintfW(path, ARRAYSIZE(path), L"%ls\\%ls", staging, data.cFileName);
+				if (SUCCEEDED(hr))
+					hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
+				if (SUCCEEDED(hr))
+				{
+					hr = IFileOperation_MoveItem(op, item, folder, NULL, NULL);
+					IShellItem_Release(item);
+				}
+			} while (SUCCEEDED(hr) && FindNextFileW(find, &data));
+			FindClose(find);
+		}
+	}
+	else
+	{
+		IFileOperation_SetOperationFlags(op, FOF_NO_UI);
+		hr = SHCreateItemFromParsingName(staging, NULL, &IID_IShellItem, (void **)&item);
+		if (SUCCEEDED(hr))
+		{
+			hr = IFileOperation_DeleteItem(op, item, NULL);
+			IShellItem_Release(item);
+		}
+	}
+	if (SUCCEEDED(hr))
+		hr = IFileOperation_PerformOperations(op);
+	IFileOperation_Release(op);
+	return hr;
+}
+
+/* Returns FALSE when nothing was started, so that the caller can use the shell's paste. */
+static BOOL wf_write_into_folder(wfClipboard *clipboard, IShellItem *folder)
+{
+	IDataObject *data_obj = NULL;
+	WfProgressDialog *progress = NULL;
+	FILEGROUPDESCRIPTORW *group = NULL;
+	FORMATETC fmt = {0};
+	STGMEDIUM medium = {0};
+	LPWSTR folder_path = NULL;
+	WCHAR *path = NULL;
+	const WCHAR *staging = NULL;
+	size_t path_cch;
+	size_t root_len;
+	BOOL started = FALSE;
+	HRESULT hr;
+
+	if (FAILED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &folder_path)) || !folder_path)
+		return FALSE;
+	if (WaitForSingleObject(clipboard->data_obj_mutex, INFINITE) == WAIT_OBJECT_0)
+	{
+		data_obj = clipboard->data_obj;
+		if (data_obj)
+			IDataObject_AddRef(data_obj);
+		ReleaseMutex(clipboard->data_obj_mutex);
+	}
+	if (!data_obj)
+		goto done;
+
+	/* `\\?\` allows long paths. Network paths are left to the shell. */
+	path_cch = wcslen(folder_path) + MAX_PATH + 64;
+	path = (WCHAR *)calloc(path_cch, sizeof(WCHAR));
+	if (!path || folder_path[0] == L'\\' ||
+	    FAILED(StringCchPrintfW(path, path_cch, L"\\\\?\\%ls%ls.gfd-%08lx%08lx", folder_path,
+	                            folder_path[wcslen(folder_path) - 1] == L'\\' ? L"" : L"\\",
+	                            GetCurrentProcessId(), GetTickCount())))
+		goto done;
+	staging = path + 4;
+	root_len = wcslen(path);
+
+	fmt.cfFormat = (CLIPFORMAT)RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW);
+	fmt.dwAspect = DVASPECT_CONTENT;
+	fmt.lindex = -1;
+	fmt.tymed = TYMED_HGLOBAL;
+	if (FAILED(IDataObject_GetData(data_obj, &fmt, &medium)) || !medium.hGlobal)
+		goto done;
+	group = (FILEGROUPDESCRIPTORW *)GlobalLock(medium.hGlobal);
+	if (!group || FAILED(CoCreateInstance(&CLSID_ProgressDialog, NULL, CLSCTX_INPROC_SERVER,
+	                                      &IID_IProgressDialog, (void **)&progress)))
+		goto done;
+	if (!CreateDirectoryW(path, NULL))
+	{
+		wf_dd_log("cannot write into the folder: %lu", GetLastError());
+		goto done;
+	}
+	SetFileAttributesW(path, FILE_ATTRIBUTE_HIDDEN);
+	started = TRUE;
+
+	progress->lpVtbl->SetTitle(progress, group->fgd[0].cFileName);
+	progress->lpVtbl->StartProgressDialog(progress, NULL, NULL, PROGDLG_NORMAL | PROGDLG_AUTOTIME,
+	                                      NULL);
+	hr = wf_paste_write_all(clipboard, data_obj, group, path, path_cch, root_len, progress);
+	progress->lpVtbl->StopProgressDialog(progress);
+	path[root_len] = L'\0';
+	wf_dd_log("writing %u items returned 0x%08lx", group->cItems, hr);
+	if (SUCCEEDED(hr))
+	{
+		hr = wf_paste_finish(staging, folder);
+		wf_dd_log("moving them into the folder returned 0x%08lx", hr);
+	}
+	if (!RemoveDirectoryW(path))
+		wf_paste_finish(staging, NULL);
+
+done:
+	if (progress)
+		progress->lpVtbl->Release(progress);
+	if (group)
+		GlobalUnlock(medium.hGlobal);
+	if (medium.hGlobal)
+		GlobalFree(medium.hGlobal);
+	if (data_obj)
+		IDataObject_Release(data_obj);
+	free(path);
+	CoTaskMemFree(folder_path);
+	return started;
+}
+
 static void wf_do_drag_drop(wfClipboard *clipboard)
 {
 	POINT pt = {0, 0};
@@ -2646,7 +2965,7 @@ static void wf_do_drag_drop(wfClipboard *clipboard)
 	folder = wf_folder_under_point(pt);
 	if (folder)
 	{
-		BOOL ok = wf_paste_into_folder(clipboard, folder);
+		BOOL ok = wf_write_into_folder(clipboard, folder) || wf_paste_into_folder(clipboard, folder);
 		IShellItem_Release(folder);
 		if (ok)
 			return;
