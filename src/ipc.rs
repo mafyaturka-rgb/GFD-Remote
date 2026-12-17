@@ -1814,6 +1814,36 @@ where
         }
     }
 
+    /// File data goes separately via `send_raw()`: as JSON it is ~3.5 times the size and slow to
+    /// encode. The receiver must call `read_clipboard_file_data()` on the message.
+    #[cfg(target_os = "windows")]
+    pub async fn send_clipboard_file(&mut self, clip: ClipboardFile) -> ResultType<()> {
+        match clip {
+            ClipboardFile::FileContentsResponse {
+                msg_flags,
+                stream_id,
+                requested_data,
+            } => {
+                self.send(&Data::ClipboardFile(ClipboardFile::FileContentsResponse {
+                    msg_flags,
+                    stream_id,
+                    requested_data: Vec::new(),
+                }))
+                .await?;
+                self.send_raw(requested_data.into()).await
+            }
+            clip => self.send(&Data::ClipboardFile(clip)).await,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub async fn read_clipboard_file_data(&mut self, clip: &mut ClipboardFile) -> ResultType<()> {
+        if let ClipboardFile::FileContentsResponse { requested_data, .. } = clip {
+            *requested_data = self.next_raw().await?.to_vec();
+        }
+        Ok(())
+    }
+
     pub async fn send_raw(&mut self, data: Bytes) -> ResultType<()> {
         self.inner.send(data).await?;
         Ok(())

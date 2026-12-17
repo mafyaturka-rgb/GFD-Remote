@@ -253,6 +253,58 @@ pub fn is_drag_drop_msg(msg: &Cliprdr) -> bool {
     })
 }
 
+pub fn file_data_len(clip: &Cliprdr) -> usize {
+    match &clip.union {
+        Some(cliprdr::Union::FileContentsResponse(resp)) => resp.requested_data.len(),
+        _ => 0,
+    }
+}
+
+/// Speed of clipboard file data. A block may take longer than one tick to arrive, so the time
+/// since the last data counts, not only the time since the last tick.
+pub struct FileSpeedMeter {
+    bytes: usize,
+    last_data: std::time::Instant,
+    bits_per_sec: u64,
+}
+
+impl Default for FileSpeedMeter {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            last_data: std::time::Instant::now(),
+            bits_per_sec: 0,
+        }
+    }
+}
+
+impl FileSpeedMeter {
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    pub fn add(&mut self, bytes: usize) {
+        if bytes > 0 && self.bytes == 0 && self.bits_per_sec == 0 {
+            // First block of a transfer: do not count the idle time before it.
+            let now = std::time::Instant::now();
+            let tick = std::time::Duration::from_secs(1);
+            self.last_data = now.checked_sub(tick).map_or(now, |t| t.max(self.last_data));
+        }
+        self.bytes += bytes;
+    }
+
+    pub fn tick(&mut self) -> u64 {
+        let elapsed = self.last_data.elapsed();
+        if self.bytes > 0 {
+            let ms = elapsed.as_millis().max(1) as u64;
+            self.bits_per_sec = self.bytes as u64 * 8 * 1000 / ms;
+            self.bytes = 0;
+            self.last_data = std::time::Instant::now();
+        } else if elapsed >= Self::IDLE {
+            self.bits_per_sec = 0;
+        }
+        self.bits_per_sec
+    }
+}
+
 #[cfg(feature = "unix-file-copy-paste")]
 pub mod unix_file_clip {
     use super::*;

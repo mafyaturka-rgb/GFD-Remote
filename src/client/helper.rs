@@ -11,6 +11,8 @@ pub struct QualityStatus {
     pub target_bitrate: Option<i32>,
     pub codec_format: Option<CodecFormat>,
     pub chroma: Option<String>,
+    /// Clipboard and drag-and-drop file data, bits per second.
+    pub file_speed: Option<u64>,
 }
 
 #[inline]

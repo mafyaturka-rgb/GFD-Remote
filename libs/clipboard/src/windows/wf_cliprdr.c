@@ -70,6 +70,10 @@
 /* Largest range served in one request, here and by the unix file server (MAX_RANGE_READ in
  * serv_files.rs). Larger IStream reads are split into requests of this size. */
 #define WF_CLIPRDR_MAX_RANGE_READ (16u * 1024u * 1024u)
+/* Read-ahead of a pasted file, grown while a request is faster than GROW_MS. */
+#define WF_CLIPRDR_MAX_READ_AHEAD (8u * 1024u * 1024u)
+#define WF_CLIPRDR_READ_AHEAD_GROW_MS 100u
+#define WF_CLIPRDR_READ_AHEAD_SHRINK_MS 250u
 static const WCHAR WF_CLIPRDR_SUPERSCRIPT_DIGITS[] = L"\x00B9\x00B2\x00B3";
 static const WCHAR WF_CLIPRDR_INVALID_FILE_NAME_CHARS[] = L"<>:\"|?*";
 
@@ -390,6 +394,11 @@ struct _CliprdrStream
 	UINT32 m_connID;
 	UINT32 m_streamId;   // unique CLIPRDR streamId; avoids leaking a heap pointer
 	UINT32 m_clipDataId; // id of the file list this stream was created from
+	BYTE *m_buf;         // fetched ahead of the reader, NULL when empty
+	ULONG m_bufLen;
+	ULONG m_readAhead; // size of the next sequential fetch
+	ULONGLONG m_bufOffset;
+	ULONGLONG m_nextFetch; // end of the last fetch
 };
 typedef struct _CliprdrStream CliprdrStream;
 
@@ -541,7 +550,6 @@ static HRESULT CliprdrEnumFORMATETC_New(ULONG nFormats, FORMATETC *pFormatEtc,
 static void CliprdrEnumFORMATETC_Delete(CliprdrEnumFORMATETC *instance);
 
 static void CliprdrStream_Delete(CliprdrStream *instance);
-static HRESULT wf_cliprdr_stream_read_split(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead);
 
 static BOOL try_open_clipboard(HWND hwnd)
 {
@@ -609,18 +617,75 @@ static ULONG STDMETHODCALLTYPE CliprdrStream_Release(IStream *This)
 	}
 }
 
+static void wf_cliprdr_stream_drop_buffer(CliprdrStream *instance)
+{
+	free(instance->m_buf);
+	instance->m_buf = NULL;
+	instance->m_bufLen = 0;
+}
+
+/* Fetch the range at the current offset into the stream buffer. Explorer reads small blocks and
+ * every request costs a round trip, so sequential reads fetch ahead. The block grows only while
+ * requests finish quickly: it shares the connection with input and video. */
+static HRESULT wf_cliprdr_stream_fill(CliprdrStream *instance, ULONG needed)
+{
+	wfClipboard *clipboard = (wfClipboard *)instance->m_pData;
+	ULONGLONG pos = instance->m_lOffset.QuadPart;
+	ULONGLONG left = instance->m_lSize.QuadPart - pos;
+	ULONGLONG start;
+	ULONGLONG elapsed;
+	ULONG want;
+	UINT ret;
+
+	wf_cliprdr_stream_drop_buffer(instance);
+	if (pos != instance->m_nextFetch)
+		instance->m_readAhead = 0;
+	want = needed > instance->m_readAhead ? needed : instance->m_readAhead;
+	if (want > WF_CLIPRDR_MAX_RANGE_READ)
+		want = WF_CLIPRDR_MAX_RANGE_READ;
+	if (want > left)
+		want = (ULONG)left;
+
+	start = GetTickCount64();
+	ret = cliprdr_send_request_filecontents(clipboard, instance->m_connID, instance->m_streamId,
+											instance->m_clipDataId, instance->m_lIndex,
+											FILECONTENTS_RANGE, (DWORD)(pos >> 32), (DWORD)pos, want);
+	elapsed = GetTickCount64() - start;
+
+	if (ret != CHANNEL_RC_OK || clipboard->req_fsize > want)
+	{
+		free(clipboard->req_fdata);
+		clipboard->req_fdata = NULL;
+		return ret != CHANNEL_RC_OK ? E_FAIL : STG_E_READFAULT;
+	}
+
+	instance->m_buf = (BYTE *)clipboard->req_fdata;
+	instance->m_bufLen = clipboard->req_fdata ? clipboard->req_fsize : 0;
+	instance->m_bufOffset = pos;
+	instance->m_nextFetch = pos + instance->m_bufLen;
+	clipboard->req_fdata = NULL;
+
+	if (elapsed < WF_CLIPRDR_READ_AHEAD_GROW_MS)
+		instance->m_readAhead =
+			want < WF_CLIPRDR_MAX_READ_AHEAD / 2 ? want * 2 : WF_CLIPRDR_MAX_READ_AHEAD;
+	else if (elapsed > WF_CLIPRDR_READ_AHEAD_SHRINK_MS)
+		instance->m_readAhead = want / 2;
+	else
+		instance->m_readAhead = want;
+	return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULONG cb,
 													ULONG *pcbRead)
 {
-	UINT ret;
+	HRESULT hr;
+	ULONG total = 0;
 	CliprdrStream *instance = (CliprdrStream *)This;
-	wfClipboard *clipboard;
 
 	if (!pv || !pcbRead || !instance)
 		return E_INVALIDARG;
 
-	clipboard = (wfClipboard *)instance->m_pData;
-	if (!clipboard)
+	if (!instance->m_pData)
 		return E_UNEXPECTED;
 
 	*pcbRead = 0;
@@ -628,68 +693,34 @@ static HRESULT STDMETHODCALLTYPE CliprdrStream_Read(IStream *This, void *pv, ULO
 	if (instance->m_lOffset.QuadPart >= instance->m_lSize.QuadPart)
 		return S_FALSE;
 
-	if (cb > WF_CLIPRDR_MAX_RANGE_READ)
-		return wf_cliprdr_stream_read_split(This, (BYTE *)pv, cb, pcbRead);
-
-	ret = cliprdr_send_request_filecontents(clipboard, instance->m_connID, instance->m_streamId,
-											instance->m_clipDataId, instance->m_lIndex,
-											FILECONTENTS_RANGE, instance->m_lOffset.HighPart,
-											instance->m_lOffset.LowPart, cb);
-
-	if (ret != CHANNEL_RC_OK)
+	while (total < cb && instance->m_lOffset.QuadPart < instance->m_lSize.QuadPart)
 	{
-		free(clipboard->req_fdata);
-		clipboard->req_fdata = NULL;
-		return E_FAIL;
-	}
+		ULONGLONG pos = instance->m_lOffset.QuadPart;
+		ULONG n;
 
-	if (clipboard->req_fsize > cb)
-	{
-		free(clipboard->req_fdata);
-		clipboard->req_fdata = NULL;
-		return STG_E_READFAULT;
-	}
+		if (!instance->m_buf || pos < instance->m_bufOffset ||
+			pos - instance->m_bufOffset >= instance->m_bufLen)
+		{
+			hr = wf_cliprdr_stream_fill(instance, cb - total);
+			if (FAILED(hr))
+				return hr;
+			if (instance->m_bufLen == 0)
+				break;
+		}
 
-	if (clipboard->req_fdata)
-	{
-		CopyMemory(pv, clipboard->req_fdata, clipboard->req_fsize);
-		free(clipboard->req_fdata);
-		clipboard->req_fdata = NULL;
-	}
-
-	*pcbRead = clipboard->req_fsize;
-	// Check overflow, can not be a real case
-	if ((instance->m_lOffset.QuadPart + clipboard->req_fsize) < instance->m_lOffset.QuadPart) {
-		// It's better to crash to release the explorer.exe
-		// This is a critical error, because the explorer is waiting for the data
-		// and the m_lOffset is wrong(overflowed)
-		return S_FALSE;
-	}
-	instance->m_lOffset.QuadPart += clipboard->req_fsize;
-
-	if (clipboard->req_fsize < cb)
-		return S_FALSE;
-
-	return S_OK;
-}
-
-static HRESULT wf_cliprdr_stream_read_split(IStream *This, BYTE *pv, ULONG cb, ULONG *pcbRead)
-{
-	HRESULT hr = S_OK;
-	ULONG total = 0;
-	ULONG chunk;
-	ULONG n;
-
-	while (total < cb && hr == S_OK)
-	{
-		chunk = cb - total < WF_CLIPRDR_MAX_RANGE_READ ? cb - total : WF_CLIPRDR_MAX_RANGE_READ;
-		n = 0;
-		hr = CliprdrStream_Read(This, pv + total, chunk, &n);
+		n = instance->m_bufLen - (ULONG)(pos - instance->m_bufOffset);
+		if (n > cb - total)
+			n = cb - total;
+		CopyMemory((BYTE *)pv + total, instance->m_buf + (pos - instance->m_bufOffset), n);
 		total += n;
+		instance->m_lOffset.QuadPart = pos + n;
+
+		/* Streams live as long as the data object, so do not keep consumed data. */
+		if (instance->m_lOffset.QuadPart == instance->m_bufOffset + instance->m_bufLen)
+			wf_cliprdr_stream_drop_buffer(instance);
 	}
+
 	*pcbRead = total;
-	if (FAILED(hr))
-		return hr;
 	return total < cb ? S_FALSE : S_OK;
 }
 
@@ -940,6 +971,7 @@ void CliprdrStream_Delete(CliprdrStream *instance)
 {
 	if (instance)
 	{
+		wf_cliprdr_stream_drop_buffer(instance);
 		free(instance->iStream.lpVtbl);
 		instance->iStream.lpVtbl = NULL;
 		free(instance);

@@ -6764,6 +6764,11 @@ async fn start_ipc(
                                     conn_id,
                                 })?;
                             }
+                            #[cfg(target_os = "windows")]
+                            ipc::Data::ClipboardFile(mut clip) => {
+                                stream.read_clipboard_file_data(&mut clip).await?;
+                                tx_from_cm.send(ipc::Data::ClipboardFile(clip))?;
+                            }
                             _ => {
                                 tx_from_cm.send(data)?;
                             }
@@ -6774,6 +6779,10 @@ async fn start_ipc(
             }
             res = rx_to_cm.recv() => {
                 match res {
+                    #[cfg(target_os = "windows")]
+                    Some(ipc::Data::ClipboardFile(clip)) => {
+                        stream.send_clipboard_file(clip).await?;
+                    }
                     Some(data) => {
                         if let Data::FS(ipc::FS::WriteBlock{id,
                             file_num,

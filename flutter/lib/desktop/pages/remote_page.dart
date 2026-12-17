@@ -1038,6 +1038,14 @@ class _RemotePageState extends State<RemotePage>
             QualityMonitor(_ffi.qualityMonitorModel), null, null),
       ),
     );
+    paints.add(
+      Positioned(
+        bottom: 10,
+        right: 10,
+        child: IgnorePointer(
+            child: FileSpeedIndicator(_ffi.qualityMonitorModel)),
+      ),
+    );
     return Stack(
       children: paints,
     );

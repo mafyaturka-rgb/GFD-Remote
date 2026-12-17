@@ -93,6 +93,8 @@ pub struct Remote<T: InvokeUiSession> {
     first_frame: bool,
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
+    #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+    file_speed: crate::clipboard_file::FileSpeedMeter,
     data_count: Arc<AtomicUsize>,
     video_format: CodecFormat,
     elevation_requested: bool,
@@ -145,6 +147,8 @@ impl<T: InvokeUiSession> Remote<T> {
             first_frame: false,
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
+            #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+            file_speed: Default::default(),
             data_count: Arc::new(AtomicUsize::new(0)),
             video_format: CodecFormat::Unknown,
             stop_voice_call_sender: None,
@@ -415,8 +419,13 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+                            let file_speed = Some(self.file_speed.tick());
+                            #[cfg(not(any(target_os = "windows", feature = "unix-file-copy-paste")))]
+                            let file_speed = None;
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                file_speed,
                                 fps,
                                 chroma,
                                 codec_format,
@@ -540,6 +549,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         let msg = crate::clipboard_file::clip_2_msg(clip);
                         allow_err!(peer.send(&msg).await);
+                        self.file_speed
+                            .add(crate::clipboard_file::file_data_len(msg.cliprdr()));
                     }
                 }
             },
@@ -2828,6 +2839,8 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         }
         log::debug!("handling cliprdr msg from server peer");
+        self.file_speed
+            .add(crate::clipboard_file::file_data_len(&clip));
         #[cfg(feature = "flutter")]
         if let Some(base::message_proto::cliprdr::Union::FormatList(_)) = &clip.union {
             if self.client_conn_id
@@ -2903,6 +2916,8 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 for msg in out_msgs.into_iter() {
                     allow_err!(_peer.send(&msg).await);
+                    self.file_speed
+                        .add(crate::clipboard_file::file_data_len(msg.cliprdr()));
                 }
             }
         }

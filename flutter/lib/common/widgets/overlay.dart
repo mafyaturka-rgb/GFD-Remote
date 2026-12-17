@@ -615,6 +615,34 @@ class QualityMonitor extends StatelessWidget {
               : const SizedBox.shrink()));
 }
 
+/// Shown while files are copied or dragged between the two computers.
+class FileSpeedIndicator extends StatelessWidget {
+  final QualityMonitorModel qualityMonitorModel;
+  const FileSpeedIndicator(this.qualityMonitorModel, {Key? key})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) => ChangeNotifierProvider.value(
+      value: qualityMonitorModel,
+      child: Consumer<QualityMonitorModel>(builder: (context, model, child) {
+        final text = model.data.fileSpeedText;
+        if (text == null) return const SizedBox.shrink();
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: Colors.black.withAlpha(180),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            const Icon(Icons.swap_vert, size: 16, color: Colors.white),
+            const SizedBox(width: 4),
+            Text(text,
+                style: const TextStyle(color: Colors.white, fontSize: 13)),
+          ]),
+        );
+      }));
+}
+
 class BlockableOverlayState extends OverlayKeyState {
   final _middleBlocked = false.obs;
 

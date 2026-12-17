@@ -3909,6 +3909,15 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  // Clipboard and drag-and-drop file data in bits per second, 0 when idle.
+  int fileSpeed = 0;
+
+  String? get fileSpeedText {
+    if (fileSpeed < 100000) return null;
+    final mbit = fileSpeed / 1000000;
+    return '${mbit.toStringAsFixed(mbit < 10 ? 1 : 0)} Mbit/s '
+        '(${(mbit / 8).toStringAsFixed(1)} MB/s)';
+  }
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -3982,6 +3991,10 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
+      }
+      if (evt.containsKey('file_speed') &&
+          (evt['file_speed'] as String).isNotEmpty) {
+        _data.fileSpeed = int.parse(evt['file_speed']);
       }
       notifyListeners();
     } catch (e) {

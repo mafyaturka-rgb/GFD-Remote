@@ -626,7 +626,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     self.cm.ui_handler.file_transfer_log(&action, &log);
                                 }
                                 #[cfg(target_os = "windows")]
-                                Data::ClipboardFile(_clip) => {
+                                Data::ClipboardFile(mut _clip) => {
+                                    if let Err(e) = self.stream.read_clipboard_file_data(&mut _clip).await {
+                                        log::error!("error reading clipboard file data: {}", e);
+                                        break;
+                                    }
                                     let is_stopping_allowed = _clip.is_beginning_message();
                                     let is_clipboard_enabled = ContextSend::is_enabled();
                                     let file_transfer_enabled = self.file_transfer_enabled;
@@ -746,6 +750,17 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         }
                         continue;
                     }
+                    #[cfg(target_os = "windows")]
+                    let data = match data {
+                        Data::ClipboardFile(clip) => {
+                            if let Err(e) = self.stream.send_clipboard_file(clip).await {
+                                log::error!("error sending clipboard file message: {}", e);
+                                break;
+                            }
+                            continue;
+                        }
+                        data => data,
+                    };
                     if let Err(e) = self.stream.send(&data).await {
                         log::error!("error encountered in IPC task, quitting: {}", e);
                         break;
